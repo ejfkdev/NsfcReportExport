@@ -84,6 +84,16 @@ export const getPage = async (
     return record ?? null;
 };
 
+export const deletePage = async (
+    projectId: string,
+    index: number,
+): Promise<void> => {
+    const db = await openDB();
+    const tx = db.transaction(PAGE_STORE, "readwrite");
+    tx.objectStore(PAGE_STORE).delete(pageKey(projectId, index));
+    await txDone(tx);
+};
+
 export const listPages = async (projectId: string): Promise<PageRecord[]> => {
     const db = await openDB();
     const tx = db.transaction(PAGE_STORE, "readonly");

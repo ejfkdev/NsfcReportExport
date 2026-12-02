@@ -1,5 +1,25 @@
 import { CacheData, GetterSetter } from "./types";
 
+export class FetchStatusError extends Error {
+    readonly status: number;
+    readonly url: string;
+
+    constructor(status: number, url: string, message?: string) {
+        super(message ?? `HTTP ${status} ${url}`);
+        this.name = "FetchStatusError";
+        this.status = status;
+        this.url = url;
+    }
+}
+
+/** 图片代理确认原图 404：报告到此结束 */
+export class PageMissingError extends Error {
+    constructor() {
+        super("页面不存在");
+        this.name = "PageMissingError";
+    }
+}
+
 export const getSecureRandomInt = (min: number, max: number) => {
     const range = max - min + 1;
     const array = new Uint32Array(1);
@@ -92,7 +112,9 @@ export const genFetch = async (url: string, signal: AbortSignal) => {
         signal,
     });
     if (!response.ok) {
-        throw new Error(
+        throw new FetchStatusError(
+            response.status,
+            url,
             `fetchImageByProxy Error: status ${response.status} ${url}`,
         );
     }
@@ -114,117 +136,59 @@ export const genFetch = async (url: string, signal: AbortSignal) => {
 // 图片地址带签名参数（?e=...&s=...），作为代理的 query 参数时必须整体编码
 const encodeProxyURL = (imgURL: string) => encodeURIComponent(imgURL);
 
+// 直连（用户自己的 IP）优先；失败后才按顺序轮换代理。
+// 顺序轮换而非并发抢答，避免同时打多个请求触发源站限流；每次轮换之间留出间隔。
+const DIRECT_TIMEOUT_MS = 60_000; // 直连可能被限速，给足时间让它下完
+const PROXY_TIMEOUT_MS = 45_000;
+const ROTATE_INTERVAL_MS = 1_500; // 轮换间隔，避免密集请求
+
 export const fetchImageByProxyBatch = async (
     imgURL: string,
     signal?: AbortSignal,
 ) => {
-    const abort = new AbortController();
-    const onAbort = () => abort.abort();
-    if (signal?.aborted) {
-        abort.abort();
-    } else {
-        signal?.addEventListener("abort", onAbort, { once: true });
-    }
-    const innerSignal = abort.signal;
     const encoded = encodeProxyURL(imgURL);
-    // 实测 trace.moe 对带签名 query 的 URL 兼容性最好，作为固定代理；
-    // 其余代理随机，直连始终作为最后的兜底
-    const traceProxy = `https://trace.moe/image-proxy?url=` + encoded;
-    const extras = [
-        `https://img03.sogoucdn.com/v2/thumb/?appid=100520147&url=` + encoded,
-        `https://img02.sogoucdn.com/v2/thumb/retype_exclude_gif/ext/auto?appid=122&url=` +
-        encoded,
-        `https://img01.sogoucdn.com/v2/thumb/?appid=122&url=` + encoded,
-        `https://img.noobzone.ru/getimg.php?url=` + encoded,
-        `https://99z.top/` + imgURL,
-        `https://cors.zme.ink/` + imgURL,
-        `https://wsrv.nl/?url=` + encoded,
-        `https://images.weserv.nl/?url=` + encoded,
-        `https://down.npee.cn/?` + encoded,
-        `https://get.2sb.org/` + imgURL,
-        `https://cdn.cdnjson.com/pic.html?url=` + encoded,
-    ]
-        .sort(() => Math.random() - 0.5)
-        .slice(0, 2);
-    const fetchs = [imgURL, traceProxy, ...extras].map((url) =>
-        genFetch(url, innerSignal)
-    );
-    const timeout = setTimeout(() => abort.abort(), 60000);
-    try {
-        const buffer = await Promise.any(fetchs);
-        return new Uint8Array(buffer);
-    } finally {
-        clearTimeout(timeout);
-        signal?.removeEventListener("abort", onAbort);
-        setTimeout(() => abort.abort(), 1);
-    }
-};
-
-export const fetchImageByProxy = async (imgURL: string) => {
-    const encoded = encodeProxyURL(imgURL);
-    const rand = getSecureRandomInt(1, 105);
-    let proxyUrl = imgURL;
-    if (inRangeInclusive(rand, 1, 10)) {
-        proxyUrl = `https://img03.sogoucdn.com/v2/thumb/?appid=100520147&url=` +
-            encoded;
-    } else if (inRangeInclusive(rand, 11, 20)) {
-        proxyUrl =
-            `https://img02.sogoucdn.com/v2/thumb/retype_exclude_gif/ext/auto?appid=122&url=` +
-            encoded;
-    } else if (inRangeInclusive(rand, 21, 30)) {
-        proxyUrl = `https://img01.sogoucdn.com/v2/thumb/?appid=122&url=` +
-            encoded;
-    } else if (inRangeInclusive(rand, 31, 40)) {
-        proxyUrl = `https://img.noobzone.ru/getimg.php?url=` + encoded;
-    } else if (inRangeInclusive(rand, 41, 50)) {
-        proxyUrl = `https://trace.moe/image-proxy?url=` + encoded;
-    } else if (inRangeInclusive(rand, 51, 60)) {
-        proxyUrl = `https://99z.top/` + imgURL;
-    } else if (inRangeInclusive(rand, 61, 70)) {
-        proxyUrl = `https://cors.zme.ink/` + imgURL;
-    } else if (inRangeInclusive(rand, 71, 80)) {
-        proxyUrl = `https://wsrv.nl/?url=` + encoded;
-    } else if (inRangeInclusive(rand, 81, 90)) {
-        proxyUrl = `https://down.npee.cn/?` + encoded;
-    } else if (inRangeInclusive(rand, 91, 100)) {
-        proxyUrl = `https://get.2sb.org/` + imgURL;
-    } else if (inRangeInclusive(rand, 101, 110)) {
-        // proxyUrl = `https://cdn.cdnjson.com/pic.html?url=` + imgURL;
-    } else {
-        proxyUrl = imgURL;
-    }
-
-    const signal = AbortSignal.timeout(30000);
-    const u = new URL(proxyUrl);
-    const blob = await fetch(proxyUrl, {
-        headers: {
-            accept: "application/json, text/plain, */*",
-            "accept-language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
-            "content-type": "application/x-www-form-urlencoded",
-            "origin": u.origin,
-            "referer": `https://${u.host}/`,
+    // 2026-12-02 实测可用节点；直连永远排第一（用户 IP），其余仅作失败后的轮换兜底。
+    // trace.moe 兼做「页面是否真的 404」的判尾信号。
+    const routes: Array<{ name: string; url: string; timeout: number }> = [
+        { name: "direct", url: imgURL, timeout: DIRECT_TIMEOUT_MS },
+        { name: "wsrv", url: `https://wsrv.nl/?url=` + encoded, timeout: PROXY_TIMEOUT_MS },
+        { name: "weserv", url: `https://images.weserv.nl/?url=` + encoded, timeout: PROXY_TIMEOUT_MS },
+        {
+            name: "opendatahub",
+            url: `https://images.opendatahub.com/api/Image/GetImageByUrl?imageurl=` + encoded,
+            timeout: PROXY_TIMEOUT_MS,
         },
-        method: "GET",
-        signal,
-    })
-        .then((response) => {
+        { name: "trace", url: `https://trace.moe/image-proxy?url=` + encoded, timeout: PROXY_TIMEOUT_MS },
+    ];
+
+    let lastErr: unknown = null;
+    for (let i = 0; i < routes.length; i++) {
+        if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+        // 非首次尝试前留出轮换间隔
+        if (i > 0) await abortableSleep(ROTATE_INTERVAL_MS, signal);
+        const route = routes[i];
+        try {
+            const buffer = await genFetch(
+                route.url,
+                fetchSignal(route.timeout, signal),
+            );
+            return new Uint8Array(buffer);
+        } catch (e) {
+            if (signal?.aborted) throw e;
+            // trace 明确 404：源站页面不存在（报告到此结束）
             if (
-                response.ok &&
-                response.headers.get("content-type") === "image/png"
+                route.name === "trace" &&
+                e instanceof FetchStatusError &&
+                e.status === 404
             ) {
-                return response;
-            } else {
-                const err = new Error(
-                    `fetchImageByProxy Error:  status: ${response.status} content-type ${
-                        response.headers.get("content-type")
-                    }`,
-                );
-                err.name = response.status.toString();
-                throw err;
+                throw new PageMissingError();
             }
-        })
-        .then((response) => response.blob());
-    return blob;
+            lastErr = e;
+            // 继续轮换下一个节点
+        }
+    }
+    throw lastErr ??
+        new Error("fetchImageByProxy Error: all routes failed " + imgURL);
 };
 
 export const show = (

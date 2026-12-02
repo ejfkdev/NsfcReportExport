@@ -1,13 +1,18 @@
 import { jsPDF } from "jspdf";
 import { getImgBlob, getImgURL, getProjectInfo } from "./nsfc";
-import { listPages, putPage } from "./idb";
+import { deletePage, listPages, putPage } from "./idb";
 import { Task, TaskProgress } from "./types";
-import { abortableSleep, getCachedData, setCachedData } from "./utils";
+import {
+    abortableSleep,
+    PageMissingError,
+    getCachedData,
+    setCachedData,
+} from "./utils";
 
-const MAX_PAGE = 500;
-const PARALLEL = 6;
-const PAGE_RETRY = 3;
-const RETRY_ROUNDS = 30;
+const MAX_PAGE = 1000;
+const PARALLEL = 4;
+const PAGE_RETRY = 2;
+const RETRY_ROUNDS = 100;
 const RETRY_DELAY_MS = 10_000;
 const DISCOVERY_RETRY = 3;
 const MAX_PAGE_CACHE_KEY = (id: string) => `img_${id}_maxpage`;
@@ -16,6 +21,16 @@ export class CancelledError extends Error {
     constructor() {
         super("任务已取消");
         this.name = "CancelledError";
+    }
+}
+
+class PageImageError extends Error {
+    readonly index: number;
+
+    constructor(index: number) {
+        super(`第${index}页图片损坏`);
+        this.name = "PageImageError";
+        this.index = index;
     }
 }
 
@@ -120,15 +135,24 @@ const downloadPage = async (
 
             const img = await getImgBlob(url, signal);
             throwIfAborted(signal);
-
-            const width = Number(img.width) || 0;
-            const height = Number(img.height) || 0;
-            if (!width || !height) throw new Error("无法解析图片尺寸");
             if (img.imageData.byteLength < 1024) throw new Error("图片过小");
 
             const blob = new Blob([new Uint8Array(img.imageData)], {
                 type: "image/png",
             });
+            // 先让浏览器真正解码一次：损坏/截断/不支持的图片在这里就会被发现并重试，
+            // 不会等到生成 PDF 时才由 jsPDF 的 PNG 解码器抛错
+            let bitmap: ImageBitmap;
+            try {
+                bitmap = await createImageBitmap(blob);
+            } catch {
+                throw new Error("图片解码失败");
+            }
+            const width = bitmap.width || Number(img.width) || 0;
+            const height = bitmap.height || Number(img.height) || 0;
+            bitmap.close?.();
+            if (!width || !height) throw new Error("无法解析图片尺寸");
+            throwIfAborted(signal);
             await putPage({
                 projectId: task.projectId,
                 index,
@@ -152,6 +176,14 @@ const downloadPage = async (
                 // 取消不向调用方抛错，避免并发任务产生未处理的 rejection
                 return;
             }
+            if (e instanceof PageMissingError) {
+                // 代理确认 404：当前页及之后都不存在
+                hooks.onPageMissing?.(index);
+                task.pages[index] = { status: "pending" };
+                task.updatedAt = Date.now();
+                hooks.onChange();
+                return;
+            }
             if (attempt === PAGE_RETRY) {
                 task.pages[index] = {
                     status: "failed",
@@ -162,7 +194,7 @@ const downloadPage = async (
                 return;
             }
             try {
-                await abortableSleep(1200 * attempt, signal);
+                await abortableSleep(2000 * attempt, signal);
             } catch {
                 return;
             }
@@ -190,6 +222,10 @@ const buildPdf = async (
     });
     doc.deletePage(1);
 
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("无法创建画布");
+
     let added = 0;
     for (let index = 1; index <= totalPages; index++) {
         const page = byIndex.get(index);
@@ -197,23 +233,46 @@ const buildPdf = async (
             if (allowMissing) continue;
             throw new Error(`第${index}页缓存丢失`);
         }
-        added++;
-        const width = page.width || 595;
-        const height = page.height || 842;
-        doc.addPage(
-            [width, height],
-            width < height ? "p" : "l",
-        );
-        const data = new Uint8Array(await page.blob.arrayBuffer());
-        doc.addImage({
-            imageData: data,
-            x: 0,
-            y: 0,
-            width,
-            height,
-            compression: "FAST",
-        });
+
+        let bitmap: ImageBitmap;
+        try {
+            bitmap = await createImageBitmap(page.blob);
+        } catch {
+            throw new PageImageError(index);
+        }
+        const width = bitmap.width || page.width || 595;
+        const height = bitmap.height || page.height || 842;
+
+        try {
+            canvas.width = width;
+            canvas.height = height;
+            // JPEG 不支持透明，先铺白底
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, width, height);
+            ctx.drawImage(bitmap, 0, 0, width, height);
+            // 统一转成 JPEG 再交给 jsPDF，绕开它对原始 PNG 的解析
+            // （fast-png 解码器遇到损坏/特殊 PNG 时会抛 Invalid typed array length）
+            const dataUrl = canvas.toDataURL("image/jpeg", 0.95);
+            doc.addPage([width, height], width < height ? "p" : "l");
+            doc.addImage(
+                dataUrl,
+                "JPEG",
+                0,
+                0,
+                width,
+                height,
+                undefined,
+                "FAST",
+            );
+            added++;
+        } catch {
+            throw new PageImageError(index);
+        } finally {
+            bitmap.close?.();
+        }
     }
+    canvas.width = 0;
+    canvas.height = 0;
 
     if (added === 0) throw new Error("没有可用的页面");
     const buffer = doc.output("arraybuffer");
@@ -352,6 +411,20 @@ export const finalizeTask = async (
         );
     } catch (e) {
         if (isCancelled(e) || hooks.signal.aborted) throw new CancelledError();
+        if (e instanceof PageImageError) {
+            // 删除损坏的缓存，避免下次继续使用；标记失败后可以手动重试该页
+            await deletePage(task.projectId, e.index);
+            task.pages[e.index] = {
+                status: "failed",
+                error: "图片损坏，请重试",
+            };
+            task.pdf = { status: "failed", error: e.message };
+            task.status = "partial";
+            task.error = `${e.message}，已标记为失败页，可点击「重试失败页」重新下载`;
+            task.updatedAt = Date.now();
+            hooks.onChange();
+            return;
+        }
         task.pdf = { status: "failed", error: errorMessage(e) };
         task.status = "partial";
         task.error = `PDF 生成失败: ${errorMessage(e)}`;
@@ -481,8 +554,9 @@ export const runTask = async (
         const knownTotal = task.totalPages > 0;
         const limit = knownTotal ? task.totalPages : MAX_PAGE;
         let reachedEnd = knownTotal;
+        let discoveryFailures = 0;
 
-        // 失败页自动重试循环：下载过程中每 10 秒补一次，主流程结束后再补最多 RETRY_ROUNDS 轮
+        // 失败页自动重试循环：下载过程中每 10 秒补一次，主流程结束后每张失败页最多再自动重试 RETRY_ROUNDS 次
         retryLoop = (async () => {
             try {
                 let postDoneBatches = 0;
@@ -505,7 +579,11 @@ export const runTask = async (
                     hooks.onNotice?.(
                         `${failed.length} 页下载失败，${
                             RETRY_DELAY_MS / 1000
-                        } 秒后自动重试…`,
+                        } 秒后自动重试${
+                            mainDone
+                                ? `（第 ${postDoneBatches}/${RETRY_ROUNDS} 次）`
+                                : ""
+                        }…`,
                     );
                     await abortableSleep(RETRY_DELAY_MS, signal);
                     if (stopRetry) return;
@@ -520,11 +598,7 @@ export const runTask = async (
                         `auto retry ${stillFailed.length} page(s):`,
                         stillFailed.slice(0, 3).join(","),
                     );
-                    await retryPageBatch(
-                        task,
-                        stillFailed.slice(0, 3),
-                        hooks,
-                    );
+                    await retryPageBatch(task, stillFailed, hooks);
                 }
             } catch (e) {
                 if (!hooks.signal.aborted && !isCancelled(e)) {
@@ -596,7 +670,20 @@ export const runTask = async (
                     }
                 }
             }
-            if (lastError) throw lastError;
+            if (lastError) {
+                // 单页取地址失败不应中断整份报告（常见于末尾页的临时证书/网关错误）；
+                // 标记为失败后继续探测后面的页，自动重试循环会补下载。
+                discoveryFailures++;
+                task.pages[index] = {
+                    status: "failed",
+                    error: errorMessage(lastError),
+                };
+                task.updatedAt = Date.now();
+                hooks.onChange();
+                if (discoveryFailures >= 5) throw lastError;
+                continue;
+            }
+            discoveryFailures = 0;
 
             if (url === "404") {
                 task.totalPages = index - 1;

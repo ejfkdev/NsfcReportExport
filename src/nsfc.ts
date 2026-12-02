@@ -220,15 +220,6 @@ const headStatus = async (
 };
 
 /**
- * 越界页的地址会在有效页路径后再拼一段固定 32 位串（共 64 位 hex）
- */
-const isOutOfRangeURL = (url: string): boolean => {
-    const path = url.split("?")[0];
-    const seg = path.split("/").pop() ?? "";
-    return /^[0-9a-f]{64}$/i.test(seg);
-};
-
-/**
  * 请求某一页的签名图片地址
  * @param token reportToken
  */
@@ -312,10 +303,6 @@ export const getImgURL = async (
         // 接口有时会随响应下发新的 reportToken
         if (page.reportToken) {
             await saveReportToken(id, page.reportToken);
-        }
-
-        if (isOutOfRangeURL(page.url)) {
-            return ["404", false];
         }
 
         const status = await headStatus(page.url, signal);

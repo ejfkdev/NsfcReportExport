@@ -17,7 +17,7 @@ import {
 import { deleteProjectPages, getPage } from "./idb";
 
 const STORAGE_KEY = "nsfc_tasks_v2";
-const MAX_RENDER_PAGES = 500;
+const MAX_RENDER_PAGES = 1000;
 
 /* ------------------------------ DOM 工具 ------------------------------ */
 
